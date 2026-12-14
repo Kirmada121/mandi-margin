@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import express from 'express';
+import {MongoClient} from 'mongodb';
+import {makeApi} from '../server/api.js';
+import {mongoRepository} from '../server/mongo.js';
+const uri=process.env.MONGO_TEST_URI;
+test('Express and MongoDB: persistent bookings, server quote, and race-safe capacity', {skip:!uri},async(t)=>{
+ const dbname='mandi_test_'+randomUUID().replaceAll('-','');
+ const client=await MongoClient.connect(uri,{serverSelectionTimeoutMS:5000});
+ const db=client.db(dbname);
+ t.after(async()=>{await db.dropDatabase();await client.close();});
+ const repo=await mongoRepository(db.collection('trips'));
+ const app=express();app.use('/api',makeApi(repo));
+ const server=app.listen(0,'127.0.0.1');
+ await new Promise(resolve=>server.once('listening',resolve));
+ t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const base='http://127.0.0.1:'+server.address().port+'/api';
+ const get=async p=>{const res=await fetch(base+p);assert.equal(res.status,200);return res.json();};
+ const post=(p,d)=>fetch(base+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});
+ assert.equal((await get('/trips'))[0].bookings.length,1);
+ const joined=await post('/trips/rishikesh-demo/bookings',{farmer:'meera',kg:100});
+ assert.equal(joined.status,201);await joined.json();
+ const quote=await post('/compare',{farmer:'hari',crop:'tomato',kg:100,fee:0,mode:'share'});
+ assert.equal((await quote.json())[0].net,2675);
+ const rejected=await post('/trips/rishikesh-demo/bookings',{farmer:'meera',kg:100});
+ assert.equal(rejected.status,409);await rejected.json();
+ const another=await MongoClient.connect(uri);try{assert.equal((await another.db(dbname).collection('trips').findOne({id:'rishikesh-demo'})).bookings.length,2);}finally{await another.close();}
+ const made=await post('/trips',{market:'dehradun',capacity:150,truck:150});assert.equal(made.status,201);
+ const trip=await made.json();
+ const results=await Promise.all(['hari','meera'].map(farmer=>post('/trips/'+trip.id+'/bookings',{farmer,kg:100})));
+ assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);await Promise.all(results.map(r=>r.json()));
+ assert.equal((await get('/trips')).find(x=>x.id===trip.id).bookings.length,1);
+ const cancelled=await fetch(base+'/trips/rishikesh-demo/bookings/meera',{method:'DELETE'});
+ assert.equal(cancelled.status,200);assert.equal((await cancelled.json()).bookings.length,1);
+});
